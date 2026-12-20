@@ -1,0 +1,8 @@
+# dsh-workbuddy-pro bundle patch
+# Mounts both Host plugin (account pool, HTTP API, 11128 guard, purge fusion, check-in, official bridge)
+# and Web sidebar/main management page.
+# Optional config overrides:
+#   config: { settingsNamespace: llm-pi-ai, poolPort: 18765, workbuddyExePath: '' }
+- insert:
+    - id: dsh-workbuddy-pro
+      name: dsh-workbuddy-pro

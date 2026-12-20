@@ -1,0 +1,11 @@
+node_modules/
+*.log
+*.tmp
+*.bak
+*.bak-*
+accounts.json
+account-manager.json
+checkin-log.jsonl
+settings.json
+.DS_Store
+Thumbs.db
