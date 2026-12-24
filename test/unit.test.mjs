@@ -454,3 +454,44 @@ test('pool passive onBeforeRequest & onUsage extract SSE usage without altering 
     await pool.dispose()
   }
 })
+
+test('aggregateByDay marks backfill-only credits as unstated and mixed days as partial', () => {
+  const days = aggregateByDay([
+    {
+      runId: 'backfill-d1',
+      dateKey: '2026-12-24',
+      calls: 72,
+      totalTokens: 1000,
+      spentCredits: null,
+      hasCreditData: false,
+      models: [{ model: 'm4', name: 'M4', creditsRate: 0.35, calls: 72, totalTokens: 1000, hasCreditData: false }],
+    },
+    {
+      runId: 'live-d1',
+      dateKey: '2026-12-24',
+      calls: 53,
+      totalTokens: 2000,
+      spentCredits: 80.85,
+      hasCreditData: true,
+      models: [{ model: 'm4', name: 'M4', creditsRate: 0.35, calls: 53, totalTokens: 2000, allocatedCredits: 80.85, hasCreditData: true, exact: true }],
+    },
+    {
+      runId: 'backfill-d0',
+      dateKey: '2026-12-22',
+      calls: 10,
+      totalTokens: 500,
+      spentCredits: null,
+      hasCreditData: false,
+      models: [{ model: 'm4', name: 'M4', creditsRate: 0.35, calls: 10, totalTokens: 500, hasCreditData: false }],
+    },
+  ])
+  const mixed = days.find((d) => d.dateKey === '2026-12-24')
+  assert.equal(mixed.hasCreditData, true)
+  assert.equal(mixed.spentCredits, 80.85)
+  assert.equal(mixed.unstatedCalls, 72)
+  assert.equal(mixed.models[0].unstatedCalls, 72)
+  const onlyBackfill = days.find((d) => d.dateKey === '2026-12-22')
+  assert.equal(onlyBackfill.hasCreditData, false)
+  assert.equal(onlyBackfill.spentCredits, null)
+  assert.equal(onlyBackfill.unstatedCalls, 10)
+})
