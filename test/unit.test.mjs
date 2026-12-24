@@ -11,6 +11,15 @@ import { cleanChildEnv, safeSlotKey, switchOfficialAuthSlot } from '../lib/offic
 import { computeOrder, startPool } from '../lib/pool.js'
 import { injectPurge, injectUserTail } from '../lib/purge.js'
 import {
+  aggregateByDay,
+  allocateModelCredits,
+  createResponseUsageParser,
+  createUsageTracker,
+  parseCreditsRate,
+  readUsageHistory,
+  writeUsageHistory,
+} from '../lib/usage.js'
+import {
   collectAccountObjects,
   normalizeAccount,
   pruneOldSnapshots,
@@ -279,5 +288,169 @@ test('official slot switching preserves migrated marker & cleans child env', () 
     assert.ok(fs.existsSync(path.join(tmpWb, 'auth-slots', 'uid-beta', 'workbuddy-desktop.info')))
   } finally {
     fs.rmSync(tmpWb, { recursive: true, force: true })
+  }
+})
+
+test('usage parser extracts SSE & JSON token usage safely', () => {
+  const sse = createResponseUsageParser('text/event-stream')
+  sse.push('data: {"id":"1","model":"deepseek-v4.1-flash","choices":[{"delta":{"content":"hi"}}]}\n\n')
+  sse.push('data: {"id":"1","model":"deepseek-v4.1-flash","usage":{"prompt_tokens":20000,"completion_tokens":500,"total_tokens":20500,"prompt_tokens_details":{"cached_tokens":18000}}}\n\n')
+  sse.push('data: [DONE]\n\n')
+  const r1 = sse.finish()
+  assert.equal(r1.model, 'deepseek-v4.1-flash')
+  assert.deepEqual(r1.usage, {
+    inputTokens: 2000,
+    cacheReadTokens: 18000,
+    cacheWriteTokens: 0,
+    outputTokens: 500,
+    totalTokens: 20500,
+  })
+
+  const jsonParser = createResponseUsageParser('application/json')
+  jsonParser.push(JSON.stringify({ model: 'glm-5.4', usage: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200 } }))
+  const r2 = jsonParser.finish()
+  assert.equal(r2.model, 'glm-5.4')
+  assert.equal(r2.usage.inputTokens, 1000)
+  assert.equal(r2.usage.outputTokens, 200)
+})
+
+test('usage tracker: exact single-model + free model, multi-model split, checkin adjustment, and 30-day history', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-usage-'))
+  const histFile = path.join(tmpDir, 'usage-history.jsonl')
+  const fakeCatalog = {
+    models: [
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', credits: 'x0.11' },
+      { id: 'glm-5.4', name: 'GLM-5.4', credits: 'x0.69' },
+      { id: 'hy4flash-free', name: 'Hy4 flash', credits: 'x0.00' },
+    ],
+  }
+  try {
+    assert.equal(parseCreditsRate('x0.11'), 0.11)
+    assert.equal(parseCreditsRate('x0.00'), 0)
+
+    // Pre-seed one recent run and one expired (>30d) run
+    const nowMs = Date.now()
+    writeUsageHistory(
+      [
+        { runId: 'old-expired', startedAt: nowMs - 40 * 24 * 3600 * 1000, lastUsedAt: nowMs - 40 * 24 * 3600 * 1000, calls: 5, models: [] },
+        {
+          runId: 'prev-run',
+          startedAt: nowMs - 3600 * 1000,
+          lastUsedAt: nowMs - 1800 * 1000,
+          dateKey: '2026-12-23',
+          calls: 10,
+          inputTokens: 5000,
+          cacheReadTokens: 45000,
+          cacheWriteTokens: 0,
+          outputTokens: 1000,
+          totalTokens: 51000,
+          spentCredits: 3.5,
+          hasCreditData: true,
+          models: [{ model: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', calls: 10, allocatedCredits: 3.5, hasCreditData: true, exact: true }],
+        },
+      ],
+      histFile,
+      nowMs,
+    )
+    assert.equal(readUsageHistory(histFile).length, 1)
+
+    const tracker = createUsageTracker({ getCatalog: () => fakeCatalog, historyFile: histFile, startedAt: nowMs })
+    const acc = { route: 'wb-a', uid: 'u-a', name: 'Alpha' }
+    tracker.recordBalance(acc, { ok: true, remain: 1000, fetchedAt: nowMs - 1000 }, 'live')
+    tracker.recordCall({
+      route: 'wb-a',
+      uid: 'u-a',
+      name: 'Alpha',
+      model: 'deepseek-v4.1-flash',
+      usage: { inputTokens: 10000, cacheReadTokens: 90000, cacheWriteTokens: 0, outputTokens: 2000, totalTokens: 102000 },
+      at: nowMs + 100,
+    })
+    tracker.recordCall({
+      route: 'wb-a',
+      uid: 'u-a',
+      name: 'Alpha',
+      model: 'hy4flash-free',
+      usage: { inputTokens: 5000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500, totalTokens: 5500 },
+      at: nowMs + 200,
+    })
+    // Simulate +100 mid-run check-in and 12.50 actual credit spend -> remain becomes 1087.50
+    tracker.recordCheckin('wb-a', 100)
+    tracker.recordBalance(acc, { ok: true, remain: 1087.5, fetchedAt: nowMs + 500 }, 'live')
+
+    const snap = tracker.buildCurrentSnapshot()
+    assert.equal(snap.calls, 2)
+    assert.equal(snap.spentCredits, 12.5)
+    const ds = snap.models.find((m) => m.model === 'deepseek-v4.1-flash')
+    const free = snap.models.find((m) => m.model === 'hy4flash-free')
+    assert.equal(ds.allocatedCredits, 12.5)
+    assert.equal(ds.exact, true)
+    assert.equal(free.allocatedCredits, 0)
+
+    // Multi-model allocation sums strictly to spentCredits
+    const split = allocateModelCredits(
+      [
+        { model: 'deepseek-v4.1-flash', creditsRate: 0.11, calls: 10, totalTokens: 10000, byAccount: { 'wb-a': { calls: 10, inputTokens: 10000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 } } },
+        { model: 'glm-5.4', creditsRate: 0.69, calls: 5, totalTokens: 10000, byAccount: { 'wb-a': { calls: 5, inputTokens: 10000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 } } },
+      ],
+      [{ route: 'wb-a', spentCredits: 10 }],
+    )
+    assert.equal(Math.round((split[0].allocatedCredits + split[1].allocatedCredits) * 100) / 100, 10)
+    assert.equal(split[0].model, 'glm-5.4')
+    assert.equal(split[0].exact, false)
+
+    assert.equal(tracker.flushNow(), true)
+    const view = tracker.buildView()
+    assert.equal(view.history.runs.length, 1)
+    assert.equal(view.history.runs[0].runId, 'prev-run')
+    assert.ok(view.history.days.length >= 1)
+    const mergedDays = aggregateByDay([
+      { dateKey: '2026-12-24', calls: 2, totalTokens: 1000, spentCredits: 1.5, hasCreditData: true, models: [{ model: 'glm-5.4', name: 'GLM-5.4', calls: 2, allocatedCredits: 1.5, hasCreditData: true, exact: true }] },
+      { dateKey: '2026-12-24', calls: 3, totalTokens: 2000, spentCredits: 2.5, hasCreditData: true, models: [{ model: 'glm-5.4', name: 'GLM-5.4', calls: 3, allocatedCredits: 2.5, hasCreditData: true, exact: true }] },
+    ])
+    assert.equal(mergedDays.length, 1)
+    assert.equal(mergedDays[0].runCount, 2)
+    assert.equal(mergedDays[0].spentCredits, 4)
+    tracker.dispose()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('pool passive onBeforeRequest & onUsage extract SSE usage without altering stream', async () => {
+  const origFetch = globalThis.fetch
+  const sseBody =
+    'data: {"id":"x","model":"deepseek-v4.1-flash","choices":[{"delta":{"content":"hello"}}]}\n\n' +
+    'data: {"id":"x","model":"deepseek-v4.1-flash","usage":{"prompt_tokens":500,"completion_tokens":50,"total_tokens":550,"prompt_tokens_details":{"cached_tokens":400}}}\n\n' +
+    'data: [DONE]\n\n'
+  globalThis.fetch = async () => new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+
+  const beforeEvents = []
+  const usageEvents = []
+  const pool = await startPool({
+    getAccounts: () => [{ route: 'wb-a', name: 'AccA', token: 'tok-a', uid: 'u-a', baseURL: 'https://copilot.tencent.com/v2' }],
+    getPinConfig: () => ({ pinnedRoute: 'wb-a', pinOnly: false }),
+    onBeforeRequest: (m, model) => beforeEvents.push({ route: m.route, model }),
+    onUsage: (ev) => usageEvents.push(ev),
+    port: 0,
+    logger: { info() {}, warn() {} },
+  })
+  try {
+    const res = await origFetch(`${pool.url}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(res.status, 200)
+    const received = await res.text()
+    assert.equal(received, sseBody)
+    assert.deepEqual(beforeEvents, [{ route: 'wb-a', model: 'deepseek-v4.1-flash' }])
+    assert.equal(usageEvents.length, 1)
+    assert.equal(usageEvents[0].model, 'deepseek-v4.1-flash')
+    assert.equal(usageEvents[0].usage.inputTokens, 100)
+    assert.equal(usageEvents[0].usage.cacheReadTokens, 400)
+    assert.equal(usageEvents[0].usage.outputTokens, 50)
+  } finally {
+    globalThis.fetch = origFetch
+    await pool.dispose()
   }
 })
