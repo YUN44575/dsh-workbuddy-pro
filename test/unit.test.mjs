@@ -494,4 +494,101 @@ test('aggregateByDay marks backfill-only credits as unstated and mixed days as p
   assert.equal(onlyBackfill.hasCreditData, false)
   assert.equal(onlyBackfill.spentCredits, null)
   assert.equal(onlyBackfill.unstatedCalls, 10)
+  assert.equal(onlyBackfill.runCount, 0)
+  assert.equal(onlyBackfill.hasBackfill, true)
+  assert.equal(mixed.runCount, 1)
+  assert.equal(mixed.hasBackfill, true)
+})
+
+test('aggregateByDay treats free-only backfill as known zero credits without unstatedCalls', () => {
+  const days = aggregateByDay([
+    {
+      runId: 'backfill-2026-12-23',
+      source: 'dsh-session-backfill',
+      dateKey: '2026-12-23',
+      calls: 50,
+      totalTokens: 50000,
+      spentCredits: null,
+      hasCreditData: false,
+      models: [{ model: 'hy4flash-free', name: 'Hy4 flash', creditsRate: 0, calls: 50, totalTokens: 50000, hasCreditData: false }],
+    },
+    {
+      runId: 'backfill-2026-12-24',
+      source: 'dsh-session-backfill',
+      dateKey: '2026-12-24',
+      calls: 329,
+      totalTokens: 27000,
+      spentCredits: null,
+      hasCreditData: false,
+      models: [
+        { model: 'hy4flash-free', name: 'Hy4 flash', creditsRate: 0, calls: 257, totalTokens: 19000, hasCreditData: false },
+        { model: 'minimax-m4', name: 'MiniMax-M4', creditsRate: 0.35, calls: 72, totalTokens: 8000, hasCreditData: false },
+      ],
+    },
+  ])
+  const freeDay = days.find((d) => d.dateKey === '2026-12-23')
+  assert.equal(freeDay.hasCreditData, true)
+  assert.equal(freeDay.spentCredits, 0)
+  assert.equal(freeDay.unstatedCalls, 0)
+  assert.equal(freeDay.models[0].unstatedCalls, 0)
+
+  const mixedFreePaid = days.find((d) => d.dateKey === '2026-12-24')
+  assert.equal(mixedFreePaid.hasCreditData, false)
+  assert.equal(mixedFreePaid.unstatedCalls, 72)
+  assert.equal(mixedFreePaid.models.find((m) => m.model === 'hy4flash-free').unstatedCalls, 0)
+  assert.equal(mixedFreePaid.models.find((m) => m.model === 'minimax-m4').unstatedCalls, 72)
+})
+
+test('external checkin bonus ignores action=already after baseline and only credits action=claimed', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-chk-bonus-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = tmpHome
+  try {
+    const today = todayDateKey()
+    // 1. Account claimed at 00:05 today (BEFORE baseline)
+    appendCheckinLog({
+      time: `${today} 00:05:00`,
+      uid: 'uid-check',
+      name: 'Alpha',
+      action: 'claimed',
+      ok: true,
+      todayCheckedIn: true,
+      credit: 100,
+      streakDays: 5,
+    })
+    // 2. Status check at 21:10 today wrote action=already (AFTER baseline)
+    appendCheckinLog({
+      time: `${today} 21:10:00`,
+      uid: 'uid-check',
+      name: 'Alpha',
+      action: 'already',
+      ok: true,
+      todayCheckedIn: true,
+      credit: 100,
+      streakDays: 5,
+    })
+    const baselineMs = Date.parse(`${today}T21:00:00`)
+    const cache = readTodayCheckinCache(today)
+    assert.equal(cache.get('uid-check')?.claimedAt, Date.parse(`${today}T00:05:00`))
+
+    const tracker = createUsageTracker({
+      getCatalog: () => ({ models: [{ id: 'minimax-m4', name: 'MiniMax-M4', credits: 'x0.35' }] }),
+      historyFile: path.join(tmpHome, 'workbuddy', 'usage-history.jsonl'),
+      startedAt: baselineMs,
+    })
+    const acc = { route: 'wb-a', uid: 'uid-check', name: 'Alpha' }
+    tracker.recordBalance(acc, { ok: true, remain: 1000, fetchedAt: baselineMs }, 'live')
+    tracker.recordCall({ route: 'wb-a', uid: 'uid-check', name: 'Alpha', model: 'minimax-m4', usage: { inputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalTokens: 1100 }, at: baselineMs + 60_000 })
+    tracker.recordBalance(acc, { ok: true, remain: 990, fetchedAt: baselineMs + 120_000 }, 'live')
+
+    const snap = tracker.buildCurrentSnapshot()
+    // Must be 10 (NOT 110!) because 21:10 was action=already, not a new claim
+    assert.equal(snap.spentCredits, 10)
+    assert.equal(snap.accounts[0].checkinBonus, 0)
+    tracker.dispose()
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
 })
