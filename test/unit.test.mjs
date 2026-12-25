@@ -1,15 +1,25 @@
+import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { fallbackCatalog, loadCatalog } from '../lib/catalog.js'
+import {
+  deriveAtRestKey,
+  deriveAtRestKeyId,
+  fieldAad,
+  isEncryptedField,
+  openEncryptedField,
+  parseDesktopAuthData,
+} from '../lib/at-rest.js'
+import { clearLiveCatalog, fallbackCatalog, fetchLiveCatalog, loadCatalog } from '../lib/catalog.js'
 import { appendCheckinLog, readTodayCheckinCache, todayDateKey } from '../lib/checkin.js'
-import { rewritePayload } from '../lib/guard.js'
+import { repairToolPairs, rewritePayload } from '../lib/guard.js'
 import { cleanChildEnv, safeSlotKey, switchOfficialAuthSlot } from '../lib/official.js'
 import { computeOrder, startPool } from '../lib/pool.js'
 import { injectPurge, injectUserTail } from '../lib/purge.js'
+import { refreshAccountToken } from '../lib/refresh.js'
 import {
   aggregateByDay,
   allocateModelCredits,
@@ -740,4 +750,210 @@ test('backup classification, check cache, single delete, and dead-only cleanup',
     else process.env.DSH_HOME = prevHome
     fs.rmSync(tmpHome, { recursive: true, force: true })
   }
+})
+
+test('at-rest AES-256-GCM field decryption, keyId mismatch, and desktop auth parsing', () => {
+  const secretB64 = Buffer.from('0123456789abcdef0123456789abcdef').toString('base64')
+  const key = deriveAtRestKey(JSON.stringify({ atRestSecretKey: secretB64 }))
+  const keyId = deriveAtRestKeyId(key)
+  assert.equal(keyId.length, 16)
+
+  const seal = (plaintext, k = key, kid = keyId) => {
+    const nonce = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', k, nonce, { authTagLength: 16 })
+    cipher.setAAD(fieldAad(kid, 1))
+    const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
+    const tag = cipher.getAuthTag()
+    const env = {
+      suite: 1,
+      keyId: kid,
+      nonce: nonce.toString('base64'),
+      authTag: tag.toString('base64'),
+      ciphertext: ct.toString('base64'),
+    }
+    return { $wbEncrypted: 1, envelope: Buffer.from(JSON.stringify(env), 'utf8').toString('base64') }
+  }
+
+  const sealedTok = seal('access-token-value-1234567890')
+  assert.equal(isEncryptedField(sealedTok), true)
+  assert.equal(openEncryptedField(sealedTok, key), 'access-token-value-1234567890')
+
+  const wrongKey = createHash('sha256').update('other-secret').digest()
+  assert.throws(() => openEncryptedField(sealedTok, wrongKey), /belongs to key/)
+
+  const parsed = parseDesktopAuthData(
+    {
+      auth: {
+        accessToken: seal('access-token-value-1234567890'),
+        refreshToken: seal('refresh-token-value-1234567890'),
+      },
+      account: {
+        uid: 'uid-test-1',
+        nickname: seal('TestUser'),
+        type: 'personal',
+      },
+    },
+    new Map([[keyId, key]]),
+  )
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.account.name, 'TestUser')
+  assert.equal(parsed.account.accessToken, 'access-token-value-1234567890')
+  assert.equal(parsed.account.refreshToken, 'refresh-token-value-1234567890')
+})
+
+test('refreshAccountToken handles success, 401 failure, and missing refreshToken', async () => {
+  const missing = await refreshAccountToken({ baseURL: 'https://copilot.tencent.com/v2' })
+  assert.equal(missing.ok, false)
+
+  const okRes = await refreshAccountToken(
+    { baseURL: 'https://copilot.tencent.com/v2', refreshToken: 'rt-old-1234567890' },
+    async (url, init) => {
+      assert.match(String(url), /\/v2\/plugin\/auth\/token\/refresh$/)
+      assert.equal(init.headers['X-Refresh-Token'], 'rt-old-1234567890')
+      return new Response(
+        JSON.stringify({ code: 0, data: { accessToken: 'at-new-1234567890', refreshToken: 'rt-new-1234567890' } }),
+        { status: 200 },
+      )
+    },
+  )
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.accessToken, 'at-new-1234567890')
+  assert.equal(okRes.refreshToken, 'rt-new-1234567890')
+
+  const failRes = await refreshAccountToken(
+    { baseURL: 'https://copilot.tencent.com/v2', refreshToken: 'rt-bad-1234567890' },
+    async () => new Response(JSON.stringify({ code: 401, message: 'expired' }), { status: 401 }),
+  )
+  assert.equal(failRes.ok, false)
+  assert.equal(failRes.status, 401)
+})
+
+test('guard repairToolPairs, tool_choice normalization, max_tokens floor, and idempotency', () => {
+  const broken = [
+    { role: 'user', content: 'run tool' },
+    { role: 'tool', tool_call_id: 'orphan', content: 'drop me' },
+    { role: 'tool', tool_call_id: 'c1', content: 'real early result' },
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ id: 'c1', type: 'function', function: { name: 'foo', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'c1', content: '(no result)' },
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ id: 'unanswered', type: 'function', function: { name: 'bar', arguments: '{}' } }],
+    },
+  ]
+  const fixed = repairToolPairs(broken)
+  assert.equal(fixed.length, 3)
+  assert.equal(fixed[1].role, 'assistant')
+  assert.equal(fixed[2].content, 'real early result')
+  assert.equal(repairToolPairs(fixed), fixed)
+
+  const raw = JSON.stringify({
+    model: 'deepseek-v4.1-flash',
+    max_tokens: 16,
+    tool_choice: { type: 'function', function: { name: 'read_file' } },
+    messages: [{ role: 'system', content: 'ok' }, ...broken],
+  })
+  const first = rewritePayload(raw)
+  assert.equal(first.changed, true)
+  const body = JSON.parse(first.body)
+  assert.equal(body.max_tokens, 512)
+  assert.equal(body.tool_choice, 'read_file')
+  assert.equal(body.messages.length, 4)
+  assert.equal(rewritePayload(first.body).changed, false)
+})
+
+test('pool per-model cooldown, low-balance soft skip, and seamless 401 auto-refresh', async () => {
+  // Low balance deprioritized for paid models, NOT skipped for free models
+  const members = [
+    { route: 'wb-low', name: 'Low', balanceRemain: 1 },
+    { route: 'wb-rich', name: 'Rich', balanceRemain: 500 },
+  ]
+  const paidPlan = computeOrder(members, new Map(), { pinnedRoute: 'wb-low', pinOnly: false }, 0, 1000, {
+    model: 'glm-5.4',
+    isFreeModel: false,
+  })
+  assert.deepEqual(paidPlan.order.map((m) => m.route), ['wb-rich', 'wb-low'])
+
+  const freePlan = computeOrder(members, new Map(), { pinnedRoute: 'wb-low', pinOnly: false }, 0, 1000, {
+    model: 'hy4flash-free',
+    isFreeModel: true,
+  })
+  assert.deepEqual(freePlan.order.map((m) => m.route), ['wb-low', 'wb-rich'])
+
+  // Per-model 429 cooldown doesn't block other models on same account
+  const health = new Map([['wb-low', { cooldownUntil: 0, modelCooldowns: { 'model-a': 5000 } }]])
+  const modelA = computeOrder(members, health, { pinnedRoute: 'wb-low', pinOnly: false }, 0, 1000, {
+    model: 'model-a',
+    isFreeModel: true,
+  })
+  const modelB = computeOrder(members, health, { pinnedRoute: 'wb-low', pinOnly: false }, 0, 1000, {
+    model: 'model-b',
+    isFreeModel: true,
+  })
+  assert.equal(modelA.order[0].route, 'wb-rich')
+  assert.equal(modelB.order[0].route, 'wb-low')
+
+  // Seamless 401 auto-refresh
+  const origFetch = globalThis.fetch
+  let refreshCount = 0
+  let authSeen = []
+  globalThis.fetch = async (url, init) => {
+    const auth = new Headers(init?.headers).get('authorization')
+    authSeen.push(auth)
+    if (auth === 'Bearer tok-stale') return new Response('expired', { status: 401 })
+    return new Response('data: ok\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  const pool = await startPool({
+    getAccounts: () => [{ route: 'wb-a', name: 'A', token: 'tok-stale', refreshToken: 'rt-1', baseURL: 'https://copilot.tencent.com/v2' }],
+    getPinConfig: () => ({ pinnedRoute: 'wb-a', pinOnly: true }),
+    onAuthFailed: async () => {
+      refreshCount += 1
+      return { token: 'tok-fresh' }
+    },
+    port: 0,
+    logger: { info() {}, warn() {} },
+  })
+  try {
+    const res = await origFetch(`${pool.url}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'hy4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(refreshCount, 1)
+    assert.deepEqual(authSeen, ['Bearer tok-stale', 'Bearer tok-fresh'])
+  } finally {
+    globalThis.fetch = origFetch
+    await pool.dispose()
+  }
+})
+
+test('catalog fetchLiveCatalog parses cli agent models and preserves friendly flags', async () => {
+  clearLiveCatalog()
+  const res = await fetchLiveCatalog(
+    { token: 'tok-1234567890123456', baseURL: 'https://copilot.tencent.com/v2' },
+    async () =>
+      new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            agents: [{ name: 'cli', models: ['m-friendly', 'm-think'] }],
+            models: [
+              { id: 'm-friendly', name: 'Friendly', credits: 'x0.10', maxInputTokens: 100000, maxOutputTokens: 8192, onlyReasoning: false },
+              { id: 'm-think', name: 'Thinker', credits: 'x0.50', maxInputTokens: 100000, maxOutputTokens: 8192, onlyReasoning: true, canDisableThinking: false },
+              { id: 'm-ignored', name: 'Ignored', credits: 'x0.20', maxInputTokens: 100000, maxOutputTokens: 8192 },
+            ],
+          },
+        }),
+        { status: 200 },
+      ),
+  )
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.models.map((m) => m.id), ['m-friendly', 'm-think'])
+  assert.equal(res.models[0].friendly, true)
+  assert.equal(res.models[1].friendly, false)
 })

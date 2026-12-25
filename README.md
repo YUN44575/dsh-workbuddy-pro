@@ -6,13 +6,14 @@
 
 | 模块 | 说明 |
 | :--- | :--- |
-| **单路由账号池 + 原生固定主号** | DSH 模型选择器只保留一家 `WorkBuddy`（本地转发 `127.0.0.1:18765/v2`），支持自由切换「自动轮转 / 固定主号 / 只盯此号」，主号 401/429 冷却时自动跳过切备用号；无双层 `fetch` 包装，健康计数 100% 对应实际承接账号 |
-| **11128 渠道校验守卫** | 仅安装一层进程内 `fetch` 守卫，自动中性化触发 11128 的 `system`/`developer`/UA 字段（fail-open） |
+| **单路由账号池 + 原生固定主号** | DSH 模型选择器只保留一家 `WorkBuddy`（本地转发 `127.0.0.1:18765/v2`），支持自由切换「自动轮转 / 固定主号 / 只盯此号」，主号 401 时优先用 `refreshToken` 无感续期、失效再切备用号；429/5xx 按模型冷却不连坐其他模型；付费模型自动避让低余额号（免费模型不跳过）；全员 401/403 直传 `401` 避免触发 5× 重试风暴 |
+| **11128 渠道守卫 + 请求修复** | 仅安装一层进程内 `fetch` 守卫，自动中性化触发 11128 的 `system`/`developer`/UA 字段（fail-open）；自动修复中断/乱序的 `tool_calls`/`tool` 配对（防 11148）、归一化 `tool_choice`、推理模型 `max_tokens` 下限抬至 512 |
 | **`dsh-purge` 破甲融合** | 兼容 `dsh-purge` 与 `dsh-purge-community`，支持 `auto` / `always` / `shell` 模式与尾锚点一键切换 |
+| **实时模型目录** | 优先从 `/v2/enterprises/personal/models` 在线拉取（30 分钟缓存），失败自动回落本机产品配置或内置目录 |
 | **每日签到与本地去重** | 面板读 `~/.dsh/workbuddy/checkin-log.jsonl` 当日缓存，打开页面 0 上游探测；点击「立即签到」跳过今日已签账号、多账号请求错峰 800ms |
 | **可读备份与可用性检测** | 删除/导入/恢复前自动快照，面板按 `MM-DD HH:mm · 原因 · 账号名单` 展示并标注 `可用 / 部分可用 / 全部废弃 / 与当前相同`；支持展开自动去重检测、单条删除、一键清理废弃及可选「全废弃自动删除」（网络波动/429/5xx 不会误删） |
 | **用量与积分分页 + 自动对齐余额** | 零额外请求旁路统计「本次开启 DSH」使用过的模型次数/Token/缓存命中率，结合基线与签到增量计算实扣与按倍率分摊积分；支持按天/按启动次查看近 30 天过往记录；点开页面按 60 秒冷却 + 有新对话触发串行自动对齐余额 |
-| **Windows 官方端无吊销切槽 & 静默导入** | 内置 `scripts/wb-token.ps1`（兼容 PowerShell 5.1 / 7+）与自动探测 `WorkBuddy.exe`，通过 `~/.workbuddy/auth-slots/<uid>/` 本地换槽（不点官方退出、不吊销旧会话），登录后一键静默导入 |
+| **官方端离线解密 & 无吊销切槽** | 优先直接离线解密 `auth/` 与 `auth-slots/` 的 `$wbEncrypted`（AES-256-GCM，无需开着官方端、自动保留 `refreshToken` 供 401 续期）；Windows 保留 `scripts/wb-token.ps1` 内存提取兜底与 `WorkBuddy.exe` 一键无吊销切槽/关端 |
 
 ## 安装
 
@@ -72,5 +73,7 @@ npm test
 
 ## 致谢与协议
 
-- 底层协议接入、模型目录、11128 渠道守卫与 `dsh-purge` 融合源自 [LIUFelix2004/dsh-workbuddy](https://github.com/LIUFelix2004/dsh-workbuddy)。
+- 底层协议接入、模型目录、11128 渠道守卫与 `dsh-purge` 融合源自 [LIUFelix2004/dsh-workbuddy](https://github.com/LIUFelix2004/dsh-workbuddy)（MIT）。
+- `$wbEncrypted` 离线解密字段帧格式与密钥派生源自 [dingminhua/dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy)（MIT, Copyright (c) 2026 LaoDing）。
+- `refreshToken` 续期、工具调用配对修复（防 11148）、`tool_choice` 归一化、`max_tokens` 下限、按模型冷却、低余额避让与实时模型目录设计参考自 [2861292267/DSH-Official-WorkBuddy-Credit-Proxy](https://github.com/2861292267/DSH-Official-WorkBuddy-Credit-Proxy)（MIT，基于 [XDTrees/dsh-workbuddy-xdpool](https://github.com/XDTrees/dsh-workbuddy-xdpool)）。
 - 本项目沿用 [MIT License](./LICENSE)。仅用于个人学习与本地工作流整合，请遵守相关平台服务条款。
