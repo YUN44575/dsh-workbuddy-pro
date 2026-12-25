@@ -20,12 +20,20 @@ import {
   writeUsageHistory,
 } from '../lib/usage.js'
 import {
+  accountsFile,
+  classifySnapshot,
   collectAccountObjects,
+  deleteDeadSnapshots,
+  deleteSnapshot,
+  jwtExpiryMs,
   normalizeAccount,
   pruneOldSnapshots,
+  readBackupCheckCache,
   readPinState,
   recentSnapshots,
   snapshotAccounts,
+  tokenFingerprint,
+  writeBackupCheckCache,
   writePinState,
   writeStore,
 } from '../lib/store.js'
@@ -140,7 +148,7 @@ test('pool HTTP server: native pin failover & clearCooldown', async () => {
       ['Bearer tok-a'],
     )
 
-    // pinOnly=true fails without touching AccB
+    // pinOnly=true fails without touching AccB (401 passed through instead of masked as 502)
     failA = true
     pinState = { pinnedRoute: 'wb-a', pinOnly: true }
     calls.length = 0
@@ -149,7 +157,7 @@ test('pool HTTP server: native pin failover & clearCooldown', async () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'hy4flash-free', messages: [{ role: 'user', content: 'hi4' }] }),
     })
-    assert.equal(r4.status, 502)
+    assert.equal(r4.status, 401)
     assert.deepEqual(
       calls.map((c) => c.auth),
       ['Bearer tok-a'],
@@ -586,6 +594,147 @@ test('external checkin bonus ignores action=already after baseline and only cred
     assert.equal(snap.spentCredits, 10)
     assert.equal(snap.accounts[0].checkinBonus, 0)
     tracker.dispose()
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('pool passes through 401 when all accounts fail auth and returns 502 on 500 errors', async () => {
+  const origFetch = globalThis.fetch
+  let mode = 'auth'
+  globalThis.fetch = async (url, init) => {
+    const auth = new Headers(init?.headers).get('authorization')
+    if (mode === 'auth') {
+      return new Response('unauthorized', { status: auth === 'Bearer tok-a' ? 401 : 403 })
+    }
+    return new Response('server error', { status: 500 })
+  }
+  const accounts = [
+    { route: 'wb-a', name: 'A', token: 'tok-a', uid: 'u-a', baseURL: 'https://copilot.tencent.com/v2' },
+    { route: 'wb-b', name: 'B', token: 'tok-b', uid: 'u-b', baseURL: 'https://copilot.tencent.com/v2' },
+  ]
+  const pool = await startPool({
+    getAccounts: () => accounts,
+    getPinConfig: () => ({ pinnedRoute: null, pinOnly: false }),
+    port: 0,
+    logger: { info() {}, warn() {} },
+  })
+  try {
+    const rAuth = await origFetch(`${pool.url}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'hy4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(rAuth.status, 401)
+
+    pool.clearCooldown()
+    mode = 'server'
+    const rServer = await origFetch(`${pool.url}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'hy4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(rServer.status, 502)
+  } finally {
+    globalThis.fetch = origFetch
+    await pool.dispose()
+  }
+})
+
+test('backup classification, check cache, single delete, and dead-only cleanup', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-bak-cls-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = tmpHome
+  try {
+    const makeJwt = (expSec) =>
+      `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ exp: expSec })).toString('base64url')}.sig1234567890123456`
+    const nowMs = Date.UTC(2026, 11, 25, 12, 0, 0)
+    const nowSec = Math.floor(nowMs / 1000)
+
+    const tokCurAlive = makeJwt(nowSec + 86400)
+    const tokExpired = makeJwt(nowSec - 3600)
+    const tokSaved401 = 'saved-401-token-0000000001'
+    const tokCachedDead = 'cached-dead-token-00000002'
+    const tokCachedAlive = 'cached-alive-token-0000003'
+    const tokUnknown = 'unknown-token-000000000004'
+
+    assert.equal(jwtExpiryMs(tokExpired), (nowSec - 3600) * 1000)
+    assert.equal(jwtExpiryMs('not-a-jwt'), null)
+    assert.equal(tokenFingerprint(tokCurAlive).length, 16)
+    assert.equal(tokenFingerprint(''), '')
+
+    const dir = path.dirname(accountsFile())
+    fs.mkdirSync(dir, { recursive: true })
+    const writeBak = (name, content) => {
+      const full = path.join(dir, name)
+      fs.writeFileSync(full, typeof content === 'string' ? content : JSON.stringify(content), 'utf8')
+      return full
+    }
+
+    const currentAccounts = [{ route: 'wb-1', name: 'Cur', token: tokCurAlive, lastBalance: { ok: true, status: 200, fetchedAt: nowMs } }]
+    const checkCache = writeBackupCheckCache(
+      {
+        tokens: {
+          [tokenFingerprint(tokCachedDead)]: { status: 'dead', httpStatus: 401, checkedAt: nowMs },
+          [tokenFingerprint(tokCachedAlive)]: { status: 'alive', httpStatus: 200, checkedAt: nowMs },
+          staleOldFp: { status: 'alive', httpStatus: 200, checkedAt: nowMs - 40 * 24 * 3600 * 1000 },
+        },
+      },
+      nowMs,
+    )
+    assert.equal(readBackupCheckCache().tokens.staleOldFp, undefined)
+
+    const fCorrupt = writeBak('accounts.json.bak-auto-1000000000001', '{broken')
+    const fEmpty = writeBak('accounts.json.bak-auto-1000000000002', { accounts: [] })
+    const fDead = writeBak('accounts.json.bak-auto-1000000000003', {
+      accounts: [
+        { name: 'Exp', token: tokExpired },
+        { name: 'Rej', token: tokSaved401, lastBalance: { ok: false, status: 401 } },
+        { name: 'CDead', token: tokCachedDead },
+      ],
+    })
+    const fSameAlive = writeBak('accounts.json.bak-auto-1000000000004', {
+      accounts: [{ name: 'Cur', token: tokCurAlive }],
+    })
+    const fPartial = writeBak('accounts.json.bak-auto-1000000000005', {
+      accounts: [
+        { name: 'Ok', token: tokCachedAlive },
+        { name: 'Dead', token: tokCachedDead },
+      ],
+    })
+    const fUnknown = writeBak('accounts.json.bak-auto-1000000000006', {
+      accounts: [{ name: 'Unk', token: tokUnknown }],
+    })
+
+    const opts = { currentAccounts, checkCache, nowMs }
+    assert.equal(classifySnapshot(fCorrupt, opts).status, 'dead')
+    assert.equal(classifySnapshot(fEmpty, opts).status, 'dead')
+    assert.equal(classifySnapshot(fDead, opts).status, 'dead')
+    const sameCls = classifySnapshot(fSameAlive, opts)
+    assert.equal(sameCls.status, 'alive')
+    assert.equal(sameCls.sameAsCurrent, true)
+    assert.equal(classifySnapshot(fPartial, opts).status, 'partial')
+    assert.equal(classifySnapshot(fUnknown, opts).status, 'unknown')
+
+    // Reject path traversal
+    assert.equal(deleteSnapshot('../accounts.json').ok, false)
+    assert.equal(deleteSnapshot('accounts.json.bak-../../evil').ok, false)
+
+    // Delete only dead snapshots
+    const cleaned = deleteDeadSnapshots(opts)
+    assert.equal(cleaned.removed, 3)
+    assert.equal(cleaned.remaining, 3)
+    const leftNames = recentSnapshots(10, opts).map((s) => s.name)
+    assert.ok(leftNames.includes(path.basename(fSameAlive)))
+    assert.ok(leftNames.includes(path.basename(fPartial)))
+    assert.ok(leftNames.includes(path.basename(fUnknown)))
+
+    // Single delete valid snapshot
+    const single = deleteSnapshot(path.basename(fUnknown))
+    assert.equal(single.ok, true)
+    assert.equal(recentSnapshots(10, opts).length, 2)
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome

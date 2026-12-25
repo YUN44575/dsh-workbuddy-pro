@@ -10,7 +10,7 @@
 | **11128 渠道校验守卫** | 仅安装一层进程内 `fetch` 守卫，自动中性化触发 11128 的 `system`/`developer`/UA 字段（fail-open） |
 | **`dsh-purge` 破甲融合** | 兼容 `dsh-purge` 与 `dsh-purge-community`，支持 `auto` / `always` / `shell` 模式与尾锚点一键切换 |
 | **每日签到与本地去重** | 面板读 `~/.dsh/workbuddy/checkin-log.jsonl` 当日缓存，打开页面 0 上游探测；点击「立即签到」跳过今日已签账号、多账号请求错峰 800ms |
-| **可读备份与一键清理** | 删除/导入/恢复前自动快照，面板按 `MM-DD HH:mm · 原因 · 账号名单` 展示，支持一键清理旧备份（留最近 5 份） |
+| **可读备份与可用性检测** | 删除/导入/恢复前自动快照，面板按 `MM-DD HH:mm · 原因 · 账号名单` 展示并标注 `可用 / 部分可用 / 全部废弃 / 与当前相同`；支持展开自动去重检测、单条删除、一键清理废弃及可选「全废弃自动删除」（网络波动/429/5xx 不会误删） |
 | **用量与积分分页 + 自动对齐余额** | 零额外请求旁路统计「本次开启 DSH」使用过的模型次数/Token/缓存命中率，结合基线与签到增量计算实扣与按倍率分摊积分；支持按天/按启动次查看近 30 天过往记录；点开页面按 60 秒冷却 + 有新对话触发串行自动对齐余额 |
 | **Windows 官方端无吊销切槽 & 静默导入** | 内置 `scripts/wb-token.ps1`（兼容 PowerShell 5.1 / 7+）与自动探测 `WorkBuddy.exe`，通过 `~/.workbuddy/auth-slots/<uid>/` 本地换槽（不点官方退出、不吊销旧会话），登录后一键静默导入 |
 
@@ -57,7 +57,8 @@ dsh plugin --profile desktop add link:/path/to/dsh-workbuddy-pro
 
 - `~/.dsh/workbuddy/accounts.json` — 账号池主文件（`0600`）
 - `~/.dsh/workbuddy/account-manager.json` — 固定主号与 `pinOnly` 设置
-- `~/.dsh/workbuddy/settings.json` — 破甲开关配置
+- `~/.dsh/workbuddy/settings.json` — 破甲开关与备份自动清理设置
+- `~/.dsh/workbuddy/backup-check-cache.json` — 备份令牌指纹检测缓存（不含明文令牌）
 - `~/.dsh/workbuddy/checkin-log.jsonl` — 每日签到日志与去重缓存
 - `~/.dsh/workbuddy/usage-history.jsonl` — 近 30 天启动周期的模型与积分用量记录
 - `~/.dsh/workbuddy/accounts-audit.log` — 备份与变更审计日志
