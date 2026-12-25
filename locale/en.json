@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "WorkBuddy Pool Pro",
-    "description": "All-in-one WorkBuddy integration for DeepSeek Harness: single-route local account pool with native pinned account & failover, 11128 channel guard, dsh-purge fusion, deduplicated daily check-ins, human-readable backups, and Windows official client slot switching & silent token import."
+    "description": "All-in-one WorkBuddy integration for DeepSeek Harness: single-route account pool (pinned failover, 401 auto-refresh, per-model cooldown, low-balance avoidance), offline AES-256-GCM decryption & clean new-account sign-in, 11128/11148 guard & tool-pair repair, dsh-purge fusion, live model catalog, Usage & Credits tab, backup health detection, and deduplicated daily check-ins."
   }
 }

@@ -13,9 +13,10 @@ import {
   openEncryptedField,
   parseDesktopAuthData,
 } from '../lib/at-rest.js'
-import { clearLiveCatalog, fallbackCatalog, fetchLiveCatalog, loadCatalog } from '../lib/catalog.js'
+import { clearLiveCatalog, fallbackCatalog, fetchLiveCatalog, loadCatalog, setLiveCatalog } from '../lib/catalog.js'
 import { appendCheckinLog, readTodayCheckinCache, todayDateKey } from '../lib/checkin.js'
 import { repairToolPairs, rewritePayload } from '../lib/guard.js'
+import { parsePersonalBalance } from '../lib/index.js'
 import { cleanChildEnv, safeSlotKey, switchOfficialAuthSlot } from '../lib/official.js'
 import { computeOrder, startPool } from '../lib/pool.js'
 import { injectPurge, injectUserTail } from '../lib/purge.js'
@@ -217,6 +218,44 @@ test('catalog fallback includes friendly flags', () => {
     assert.ok(cat.models.some((m) => m.friendly === false))
   } finally {
     fs.rmSync(tmpEmpty, { recursive: true, force: true })
+  }
+})
+
+test('catalog local config is filtered by agents.cli and live catalog persists to disk cache', () => {
+  clearLiveCatalog()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-cat-cli-'))
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-cat-empty-'))
+  try {
+    const cfgDir = path.join(tmp, 'storage', 'scoped')
+    fs.mkdirSync(cfgDir, { recursive: true })
+    const mk = (id, name) => ({ id, name, credits: 'x0.10', maxInputTokens: 1000, maxOutputTokens: 100, onlyReasoning: true })
+    fs.writeFileSync(
+      path.join(cfgDir, 'wb-product-config.json'),
+      JSON.stringify({
+        'product-config-snapshot': {
+          data: {
+            models: [mk('m-legacy', 'Legacy'), mk('m2', 'Two'), mk('m1', 'One')],
+            agents: [{ name: 'cli', models: ['m1', 'm2'] }],
+          },
+        },
+      }),
+    )
+    const local = loadCatalog(tmp)
+    assert.equal(local.source, 'local')
+    assert.deepEqual(local.models.map((m) => m.id), ['m1', 'm2'])
+
+    const cacheFile = path.join(emptyDir, 'catalog-cache.json')
+    setLiveCatalog(local.models, Date.now(), { persistTo: cacheFile })
+    assert.equal(loadCatalog(emptyDir).source, 'live')
+    clearLiveCatalog()
+    const cached = loadCatalog(emptyDir, { cacheFile })
+    assert.equal(cached.source, 'cache')
+    assert.deepEqual(cached.models.map((m) => m.id), ['m1', 'm2'])
+    assert.equal(loadCatalog(emptyDir).source, 'fallback')
+  } finally {
+    clearLiveCatalog()
+    fs.rmSync(tmp, { recursive: true, force: true })
+    fs.rmSync(emptyDir, { recursive: true, force: true })
   }
 })
 
@@ -956,4 +995,40 @@ test('catalog fetchLiveCatalog parses cli agent models and preserves friendly fl
   assert.deepEqual(res.models.map((m) => m.id), ['m-friendly', 'm-think'])
   assert.equal(res.models[0].friendly, true)
   assert.equal(res.models[1].friendly, false)
+})
+
+test('parsePersonalBalance computes true total/remain/used from CreditGroups and rounds floats', () => {
+  const res = parsePersonalBalance(
+    {
+      SubscriptionPackageName: '体验版',
+      IsPaidUser: false,
+      TotalCredits: 1457.23000024,
+      CreditGroups: [
+        { Kind: 'plan_base', Name: '套餐基础积分', CycleTotalCapacity: 500, CycleRemainCapacity: 0, CycleUsedCapacity: 500 },
+        {
+          Kind: 'benefit',
+          Name: '平台奖励积分',
+          CycleTotalCapacity: 2300,
+          CycleRemainCapacity: 1457.23000024,
+          CycleUsedCapacity: 842.76999976,
+        },
+      ],
+    },
+    1700000000000,
+  )
+  assert.equal(res.total, 2800)
+  assert.equal(res.remain, 1457.23)
+  assert.equal(res.used, 1342.77)
+  assert.equal(res.groups.length, 2)
+  assert.equal(res.groups[1].remain, 1457.23)
+  assert.equal(res.groups[1].used, 842.77)
+
+  const fallback = parsePersonalBalance({
+    SubscriptionPackageName: '基础版',
+    TotalCredits: 320.5,
+    Packages: [{ CycleTotalCapacity: 1000, CycleRemainCapacity: 320.5 }],
+  })
+  assert.equal(fallback.total, 1000)
+  assert.equal(fallback.remain, 320.5)
+  assert.equal(fallback.used, 679.5)
 })

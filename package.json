@@ -1,8 +1,9 @@
 {
   "name": "dsh-workbuddy-pro",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": false,
-  "description": "All-in-one WorkBuddy integration for DeepSeek Harness: unified account pool with native pinned account & failover, 11128 channel guard, dsh-purge fusion, daily check-in deduplication, readable backups, and Windows official client slot switching & silent import.",
+  "author": "YUN44575",
+  "description": "All-in-one WorkBuddy integration for DeepSeek Harness: single-route account pool with native pinned failover, offline AES-256-GCM decryption & refreshToken auto-renewal, per-model cooldown, tool-pair repair & 11128 guard, dsh-purge fusion, live model catalog, Usage & Credits tab, backup health detection, daily check-in deduplication, and Windows official client clean new-account sign-in.",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
@@ -14,7 +15,6 @@
   },
   "files": [
     "lib",
-    "scripts",
     "locale",
     "cordis.patch.yml",
     "icon.svg",

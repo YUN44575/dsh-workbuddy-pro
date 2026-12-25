@@ -6,6 +6,10 @@ node_modules/
 accounts.json
 account-manager.json
 checkin-log.jsonl
+usage-history.jsonl
+backup-check-cache.json
+catalog-cache.json
+accounts-audit.log
 settings.json
 .DS_Store
 Thumbs.db
